@@ -1,0 +1,8 @@
+{
+  "name": "KYIV-95: Neo-Kyiv CorpSec FPS-RPG",
+  "description": "Modular C++20 and Lua 5.4 Neo-Kyiv industrial cyberpunk retro FPS-RPG engine, native unit test suite, architecture documentation, and interactive Three.js Retro 3D procedural multi-floor sector generator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
