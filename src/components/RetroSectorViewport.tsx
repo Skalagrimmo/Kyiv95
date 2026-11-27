@@ -13,7 +13,6 @@ import {
 } from 'lucide-react';
 import {
   BIOME_CONFIGS,
-  isWalkableTile,
   TileKind,
   type SectorMapData,
 } from '../engine/procGenMirror';
@@ -30,18 +29,20 @@ import {
   createInitialGameState,
   healPlayerAtStation,
   setActiveWeaponForSlot,
-  setNearbyPrompt,
   startNewRun,
   WEAPON_SPECS,
   type GameState,
   type WeaponSlot,
 } from '../engine/gameState';
 import { retroAudio } from '../engine/retroAudio';
+import {
+  getNearbyInteraction,
+  stepSimulation,
+  type SimulationInput,
+} from '../engine/simulation';
 
 type ViewMode = 'walkthrough' | 'orbit';
 
-const _forward = new THREE.Vector3();
-const _right = new THREE.Vector3();
 const _rayOrigin = new THREE.Vector3();
 const _rayDir = new THREE.Vector3();
 
@@ -94,6 +95,8 @@ export const RetroSectorViewport: React.FC = () => {
     dragging: boolean;
     lastPointerX: number;
     lastPointerY: number;
+    pendingLookX: number;
+    pendingLookY: number;
     raycaster: THREE.Raycaster;
   } | null>(null);
 
@@ -311,6 +314,8 @@ export const RetroSectorViewport: React.FC = () => {
       dragging: false,
       lastPointerX: 0,
       lastPointerY: 0,
+      pendingLookX: 0,
+      pendingLookY: 0,
       raycaster: new THREE.Raycaster(),
     };
 
@@ -318,28 +323,6 @@ export const RetroSectorViewport: React.FC = () => {
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
     }
-
-    const canStandAt = (wx: number, wz: number): boolean => {
-      const current = gameRef.current;
-      if (!current) return false;
-      const radius = 0.45;
-      const checks = [
-        [wx - radius, wz - radius],
-        [wx + radius, wz - radius],
-        [wx - radius, wz + radius],
-        [wx + radius, wz + radius],
-      ];
-      for (const [cx, cz] of checks) {
-        const tx = Math.round(cx / TILE_SIZE);
-        const ty = Math.round(cz / TILE_SIZE);
-        if (tx < 0 || ty < 0 || tx >= current.map.width || ty >= current.map.height) {
-          return false;
-        }
-        const t = current.map.tiles[ty * current.map.width + tx] as TileKind;
-        if (!isWalkableTile(t)) return false;
-      }
-      return true;
-    };
 
     const fireWeapon = () => {
       const eng = engineRef.current;
@@ -380,15 +363,14 @@ export const RetroSectorViewport: React.FC = () => {
       const eng = engineRef.current;
       const current = gameRef.current;
       if (!eng || !current || !eng.builtSector) return;
-      for (const hsPos of eng.builtSector.healthStations) {
-        if (eng.playerPos.distanceTo(hsPos) < 3.6) {
-          healPlayerAtStation(current);
-          setUiVersion((v) => v + 1);
-          retroAudio.playHealthStation();
-          return;
-        }
+      const interaction = getNearbyInteraction(current);
+      if (interaction === 'health_station') {
+        healPlayerAtStation(current);
+        setUiVersion((v) => v + 1);
+        retroAudio.playHealthStation();
+        return;
       }
-      if (eng.playerPos.distanceTo(eng.builtSector.exitPosition) < 3.6) {
+      if (interaction === 'elevator') {
         advanceFloor(current);
         rebuildSceneSector();
         setUiVersion((v) => v + 1);
@@ -443,10 +425,8 @@ export const RetroSectorViewport: React.FC = () => {
       eng.lastPointerY = e.clientY;
 
       if (eng.viewMode === 'walkthrough') {
-        const current = gameRef.current;
-        if (!current) return;
-        current.player.yaw -= dx * 0.0042;
-        current.player.pitch = THREE.MathUtils.clamp(current.player.pitch - dy * 0.0032, -0.75, 0.75);
+        eng.pendingLookX += dx;
+        eng.pendingLookY += dy;
       } else {
         eng.orbitAzimuth -= dx * 0.006;
         eng.orbitPolar = THREE.MathUtils.clamp(eng.orbitPolar - dy * 0.005, 0.25, 1.38);
@@ -515,34 +495,44 @@ export const RetroSectorViewport: React.FC = () => {
 
       const dt = Math.min(clock.getDelta(), 0.05);
       const elapsed = clock.elapsedTime;
+      const refreshNearbyPrompt = minimapTick + dt > 0.12;
+      const forward =
+        (eng.keys['KeyW'] || eng.keys['ArrowUp'] ? 1 : 0) +
+        (eng.keys['KeyS'] || eng.keys['ArrowDown'] ? -1 : 0);
+      const strafe = (eng.keys['KeyD'] ? 1 : 0) + (eng.keys['KeyA'] ? -1 : 0);
+      const turn =
+        (eng.keys['KeyQ'] || eng.keys['ArrowLeft'] ? 1 : 0) +
+        (eng.keys['KeyR'] || eng.keys['ArrowRight'] ? -1 : 0);
+      const input: SimulationInput = {
+        viewMode: eng.viewMode,
+        forward,
+        strafe,
+        turn,
+        lookDelta: { dx: eng.pendingLookX, dy: eng.pendingLookY },
+        refreshNearbyPrompt,
+      };
+      eng.pendingLookX = 0;
+      eng.pendingLookY = 0;
+      // Bob uses intent, not simulation output; the simulation emits no movement events.
+      const moving = forward !== 0 || strafe !== 0;
+      const events = stepSimulation(current, dt, input);
       eng.playerPos.set(current.player.pos.x, current.player.pos.y, current.player.pos.z);
+
+      for (const event of events) {
+        if (event.type === 'nearbyPromptChanged') {
+          const displayedPrompt = current.ui.nearbyPrompt;
+          const promptEl = promptRef.current;
+          if (promptEl) {
+            const text = displayedPrompt ?? '';
+            if (promptEl.textContent !== text) promptEl.textContent = text;
+            promptEl.classList.toggle('hidden', !displayedPrompt || eng.viewMode !== 'walkthrough');
+          }
+        }
+      }
 
       if (eng.viewMode === 'walkthrough') {
         eng.weaponRoot.visible = true;
-        if (eng.keys['KeyQ'] || eng.keys['ArrowLeft']) current.player.yaw += 2.1 * dt;
-        if (eng.keys['KeyR'] || eng.keys['ArrowRight']) current.player.yaw -= 2.1 * dt;
-
-        _forward.set(-Math.sin(current.player.yaw), 0, -Math.cos(current.player.yaw));
-        _right.set(Math.cos(current.player.yaw), 0, -Math.sin(current.player.yaw));
-
-        let moveZ = 0;
-        let moveX = 0;
-        if (eng.keys['KeyW'] || eng.keys['ArrowUp']) moveZ += 1;
-        if (eng.keys['KeyS'] || eng.keys['ArrowDown']) moveZ -= 1;
-        if (eng.keys['KeyD']) moveX += 1;
-        if (eng.keys['KeyA']) moveX -= 1;
-
-        const speed = 7.2 * dt;
-        const moving = moveX !== 0 || moveZ !== 0;
-        if (moving) {
-          const nx = current.player.pos.x + (_forward.x * moveZ + _right.x * moveX) * speed;
-          const nz = current.player.pos.z + (_forward.z * moveZ + _right.z * moveX) * speed;
-          if (canStandAt(nx, current.player.pos.z)) current.player.pos.x = nx;
-          if (canStandAt(current.player.pos.x, nz)) current.player.pos.z = nz;
-          eng.bobPhase += dt * 9.5;
-        }
-        eng.playerPos.set(current.player.pos.x, current.player.pos.y, current.player.pos.z);
-
+        if (moving) eng.bobPhase += dt * 9.5;
         const bobY = moving ? Math.sin(eng.bobPhase) * 0.045 : 0;
         eng.camera.position.x = THREE.MathUtils.damp(eng.camera.position.x, current.player.pos.x, 16, dt);
         eng.camera.position.y = THREE.MathUtils.damp(eng.camera.position.y, 1.65 + bobY, 16, dt);
@@ -590,26 +580,6 @@ export const RetroSectorViewport: React.FC = () => {
       if (minimapTick > 0.12) {
         minimapTick = 0;
         drawMinimap(current.map, current.player.pos.x, current.player.pos.z, current.player.yaw);
-        let hint: string | null = null;
-        if (eng.builtSector && eng.viewMode === 'walkthrough') {
-          for (const hsPos of eng.builtSector.healthStations) {
-            if (eng.playerPos.distanceTo(hsPos) < 3.6) {
-              hint = 'HEALTH STATION READY · PRESS [E] TO HEAL (+25 HP)';
-              break;
-            }
-          }
-          if (!hint && eng.playerPos.distanceTo(eng.builtSector.exitPosition) < 3.6) {
-            hint = 'FREIGHT ELEVATOR · PRESS [E] TO ADVANCE FLOOR';
-          }
-        }
-        setNearbyPrompt(current, hint);
-        const displayedPrompt = current.ui.nearbyPrompt;
-        const promptEl = promptRef.current;
-        if (promptEl) {
-          const text = displayedPrompt ?? '';
-          if (promptEl.textContent !== text) promptEl.textContent = text;
-          promptEl.classList.toggle('hidden', !displayedPrompt || eng.viewMode !== 'walkthrough');
-        }
       }
 
       renderer.render(scene, camera);
