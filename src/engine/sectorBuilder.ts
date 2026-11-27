@@ -7,9 +7,9 @@ import {
   type SectorMapData,
 } from './procGenMirror';
 import type { RetroTextureSet } from './textureFactory';
+import { TILE_SIZE, WALL_HEIGHT } from './worldConstants';
 
-export const TILE_SIZE = 2.6;
-export const WALL_HEIGHT = 3.2;
+export { TILE_SIZE, WALL_HEIGHT } from './worldConstants';
 
 export interface BuiltSectorScene {
   rootGroup: THREE.Group;

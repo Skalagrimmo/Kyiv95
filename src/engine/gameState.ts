@@ -7,7 +7,7 @@ import {
   type SectorMapData,
   type Vec2i,
 } from './procGenMirror';
-import { TILE_SIZE } from './sectorBuilder';
+import { TILE_SIZE } from './worldConstants';
 
 export type GamePhase = 'playing' | 'paused' | 'victory' | 'gameover';
 export type WeaponSlot = 'shotgun' | 'm16' | 'rg95';
@@ -102,6 +102,7 @@ export interface PlayerState {
   pitch: number;
   health: number;
   maxHealth: number;
+  healCap: number;
   armor: number;
   maxArmor: number;
   activeWeapon: WeaponSlot;
@@ -318,6 +319,7 @@ export function createInitialGameState(
       pitch: -0.04,
       health: Math.min(maxHealth, carryOverPlayer?.health ?? 100),
       maxHealth,
+      healCap: 150,
       armor: Math.min(maxArmor, carryOverPlayer?.armor ?? 75),
       maxArmor,
       activeWeapon: 'shotgun',
@@ -339,6 +341,55 @@ export function createInitialGameState(
       lastEventLog: `${map.biome} · SECTOR READY`,
     },
   };
+}
+
+export function setActiveWeaponForSlot(state: GameState, slot: WeaponSlot): void {
+  state.player.activeWeapon = slot;
+  state.player.ammoByWeapon[slot] = WEAPON_SPECS[slot].maxAmmo;
+}
+
+export function consumeAmmoForShot(state: GameState): void {
+  const slot = state.player.activeWeapon;
+  const maxAmmo = WEAPON_SPECS[slot].maxAmmo;
+  const ammo = state.player.ammoByWeapon[slot];
+  state.player.ammoByWeapon[slot] = ammo > 0 ? ammo - 1 : maxAmmo;
+}
+
+export function healPlayerAtStation(state: GameState): void {
+  state.player.health = Math.min(state.player.healCap, state.player.health + 25);
+}
+
+export function startNewRun(state: GameState, seed: number, floor: number): void {
+  const fresh = createInitialGameState(seed, floor);
+  state.phase = fresh.phase;
+  state.run = fresh.run;
+  state.map = fresh.map;
+  state.player = fresh.player;
+  state.world = fresh.world;
+  state.ui = fresh.ui;
+}
+
+export function advanceFloor(state: GameState, explicitFloor?: number): void {
+  const floor =
+    explicitFloor === undefined
+      ? state.run.floor >= 4
+        ? 1
+        : state.run.floor + 1
+      : Math.max(1, Math.min(4, Math.floor(explicitFloor)));
+  const map = generateSectorMap(state.run.seed, floor);
+  state.run.floor = map.floorNumber;
+  state.map = map;
+  state.world = createWorldRuntimeFromMap(map);
+  state.player.pos = {
+    x: map.entrySpawn.x * TILE_SIZE,
+    y: 1.65,
+    z: map.entrySpawn.y * TILE_SIZE,
+  };
+  state.ui.nearbyPrompt = null;
+}
+
+export function setNearbyPrompt(state: GameState, prompt: string | null): void {
+  state.ui.nearbyPrompt = prompt;
 }
 
 export function isTilePassable(state: GameState, tx: number, ty: number): boolean {

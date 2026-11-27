@@ -13,7 +13,6 @@ import {
 } from 'lucide-react';
 import {
   BIOME_CONFIGS,
-  generateSectorMap,
   isWalkableTile,
   TileKind,
   type SectorMapData,
@@ -22,27 +21,24 @@ import { createRetroTextureSet, type RetroTextureSet } from '../engine/textureFa
 import {
   buildSectorGeometry,
   buildWeaponViewmodel,
-  TILE_SIZE,
   type BuiltSectorScene,
 } from '../engine/sectorBuilder';
+import { TILE_SIZE } from '../engine/worldConstants';
+import {
+  advanceFloor,
+  consumeAmmoForShot,
+  createInitialGameState,
+  healPlayerAtStation,
+  setActiveWeaponForSlot,
+  setNearbyPrompt,
+  startNewRun,
+  WEAPON_SPECS,
+  type GameState,
+  type WeaponSlot,
+} from '../engine/gameState';
 import { retroAudio } from '../engine/retroAudio';
 
 type ViewMode = 'walkthrough' | 'orbit';
-type WeaponSlot = 'shotgun' | 'm16' | 'rg95';
-
-interface HudVitals {
-  health: number;
-  armor: number;
-  ammo: number;
-  maxAmmo: number;
-  nearbyHint: string | null;
-}
-
-const WEAPON_DEFS: Record<WeaponSlot, { key: string; name: string; maxAmmo: number }> = {
-  shotgun: { key: '2', name: '79-ODSHBr', maxAmmo: 28 },
-  m16: { key: '3', name: 'M16 Carbine', maxAmmo: 90 },
-  rg95: { key: '4', name: 'RG-95 Rail', maxAmmo: 24 },
-};
 
 const _forward = new THREE.Vector3();
 const _right = new THREE.Vector3();
@@ -52,24 +48,23 @@ const _rayDir = new THREE.Vector3();
 export const RetroSectorViewport: React.FC = () => {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const minimapCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const promptRef = useRef<HTMLDivElement | null>(null);
 
-  const [seed, setSeed] = useState<number>(790195);
+  const gameRef = useRef<GameState | null>(null);
+  if (!gameRef.current) {
+    gameRef.current = createInitialGameState(790195, 3);
+  }
+  const state = gameRef.current;
+
   const [seedInput, setSeedInput] = useState<string>('790195');
-  const [floor, setFloor] = useState<number>(3);
   const [viewMode, setViewMode] = useState<ViewMode>('walkthrough');
-  const [weapon, setWeapon] = useState<WeaponSlot>('shotgun');
   const [crtEnabled, setCrtEnabled] = useState<boolean>(false);
   const [muted, setMuted] = useState<boolean>(false);
   const [controlsOpen, setControlsOpen] = useState<boolean>(true);
   const [webglLost, setWebglLost] = useState<boolean>(false);
-  const [sector, setSector] = useState<SectorMapData>(() => generateSectorMap(790195, 3));
-  const [vitals, setVitals] = useState<HudVitals>({
-    health: 100,
-    armor: 75,
-    ammo: 28,
-    maxAmmo: 28,
-    nearbyHint: null,
-  });
+  // Render trigger only; the HUD always reads gameRef.current.
+  const [uiVersion, setUiVersion] = useState<number>(0);
+  void uiVersion;
 
   // Mutable engine refs so React UI updates never tear down the WebGLRenderer
   const engineRef = useRef<{
@@ -88,8 +83,6 @@ export const RetroSectorViewport: React.FC = () => {
     viewMode: ViewMode;
     weapon: WeaponSlot;
     playerPos: THREE.Vector3;
-    yaw: number;
-    pitch: number;
     orbitAzimuth: number;
     orbitPolar: number;
     orbitRadius: number;
@@ -103,6 +96,25 @@ export const RetroSectorViewport: React.FC = () => {
     lastPointerY: number;
     raycaster: THREE.Raycaster;
   } | null>(null);
+
+  const selectWeapon = useCallback((slot: WeaponSlot) => {
+    const game = gameRef.current;
+    if (!game) return;
+    setActiveWeaponForSlot(game, slot);
+
+    const eng = engineRef.current;
+    if (eng) {
+      eng.weapon = slot;
+      if (eng.weaponModel) {
+        eng.weaponRoot.remove(eng.weaponModel);
+      }
+      const nextModel = buildWeaponViewmodel(slot);
+      eng.weaponRoot.add(nextModel);
+      eng.weaponModel = nextModel;
+    }
+
+    setUiVersion((v) => v + 1);
+  }, []);
 
   const drawMinimap = useCallback((mapData: SectorMapData, px: number, pz: number, yaw: number) => {
     const canvas = minimapCanvasRef.current;
@@ -156,53 +168,51 @@ export const RetroSectorViewport: React.FC = () => {
     ctx.stroke();
   }, []);
 
-  const rebuildSceneSector = useCallback(
-    (nextSector: SectorMapData) => {
-      const eng = engineRef.current;
-      if (!eng) return;
+  const rebuildSceneSector = useCallback(() => {
+    const eng = engineRef.current;
+    const game = gameRef.current;
+    if (!eng || !game) return;
+    const nextSector = game.map;
 
-      if (eng.builtSector) {
-        eng.scene.remove(eng.builtSector.rootGroup);
-        eng.builtSector.dispose();
-        eng.builtSector = null;
-      }
-      if (eng.texSet) {
-        eng.texSet.dispose();
-        eng.texSet = null;
-      }
+    if (eng.builtSector) {
+      eng.scene.remove(eng.builtSector.rootGroup);
+      eng.builtSector.dispose();
+      eng.builtSector = null;
+    }
+    if (eng.texSet) {
+      eng.texSet.dispose();
+      eng.texSet = null;
+    }
 
-      const biomeCfg = BIOME_CONFIGS[nextSector.floorNumber];
-      eng.scene.background = new THREE.Color(biomeCfg.skyHex);
-      eng.scene.fog = new THREE.FogExp2(biomeCfg.fogHex, biomeCfg.fogDensity);
-      eng.dirLight.color.setHex(biomeCfg.keyLightHex);
-      eng.hemiLight.color.setHex(biomeCfg.hemiSkyHex);
-      eng.hemiLight.groundColor.setHex(biomeCfg.hemiGroundHex);
+    const biomeCfg = BIOME_CONFIGS[nextSector.floorNumber];
+    eng.scene.background = new THREE.Color(biomeCfg.skyHex);
+    eng.scene.fog = new THREE.FogExp2(biomeCfg.fogHex, biomeCfg.fogDensity);
+    eng.dirLight.color.setHex(biomeCfg.keyLightHex);
+    eng.hemiLight.color.setHex(biomeCfg.hemiSkyHex);
+    eng.hemiLight.groundColor.setHex(biomeCfg.hemiGroundHex);
 
-      const texSet = createRetroTextureSet(nextSector.biome, eng.renderer);
-      const built = buildSectorGeometry(nextSector, texSet, eng.isSoftwareGl);
-      eng.scene.add(built.rootGroup);
+    const texSet = createRetroTextureSet(nextSector.biome, eng.renderer);
+    const built = buildSectorGeometry(nextSector, texSet, eng.isSoftwareGl);
+    eng.scene.add(built.rootGroup);
 
-      eng.texSet = texSet;
-      eng.builtSector = built;
-      eng.sectorData = nextSector;
+    eng.texSet = texSet;
+    eng.builtSector = built;
+    eng.sectorData = nextSector;
 
-      const startX = nextSector.entrySpawn.x * TILE_SIZE;
-      const startZ = nextSector.entrySpawn.y * TILE_SIZE;
-      eng.playerPos.set(startX, 1.65, startZ);
-      eng.orbitTarget.set(
-        (nextSector.width * TILE_SIZE) / 2,
-        0,
-        (nextSector.height * TILE_SIZE) / 2,
-      );
-      drawMinimap(nextSector, startX, startZ, eng.yaw);
-    },
-    [drawMinimap],
-  );
+    eng.playerPos.set(game.player.pos.x, game.player.pos.y, game.player.pos.z);
+    eng.orbitTarget.set(
+      (nextSector.width * TILE_SIZE) / 2,
+      0,
+      (nextSector.height * TILE_SIZE) / 2,
+    );
+    drawMinimap(nextSector, game.player.pos.x, game.player.pos.z, game.player.yaw);
+  }, [drawMinimap]);
 
   // Initialize Three.js WebGLRenderer & game loop once
   useEffect(() => {
     const mount = canvasMountRef.current;
-    if (!mount) return;
+    const game = gameRef.current;
+    if (!mount || !game) return;
 
     const isSoftwareGl = (() => {
       const probe = document.createElement('canvas').getContext('webgl2');
@@ -267,10 +277,9 @@ export const RetroSectorViewport: React.FC = () => {
 
     const weaponRoot = new THREE.Group();
     camera.add(weaponRoot);
-    const initialWeapon = buildWeaponViewmodel('shotgun');
+    const initialWeapon = buildWeaponViewmodel(game.player.activeWeapon);
     weaponRoot.add(initialWeapon);
 
-    const initialSector = generateSectorMap(790195, 3);
     engineRef.current = {
       scene,
       camera,
@@ -283,23 +292,17 @@ export const RetroSectorViewport: React.FC = () => {
       builtSector: null,
       texSet: null,
       isSoftwareGl,
-      sectorData: initialSector,
+      sectorData: game.map,
       viewMode: 'walkthrough',
-      weapon: 'shotgun',
-      playerPos: new THREE.Vector3(
-        initialSector.entrySpawn.x * TILE_SIZE,
-        1.65,
-        initialSector.entrySpawn.y * TILE_SIZE,
-      ),
-      yaw: 0,
-      pitch: -0.04,
+      weapon: game.player.activeWeapon,
+      playerPos: new THREE.Vector3(game.player.pos.x, game.player.pos.y, game.player.pos.z),
       orbitAzimuth: Math.PI / 4,
       orbitPolar: 0.78,
       orbitRadius: 68,
       orbitTarget: new THREE.Vector3(
-        (initialSector.width * TILE_SIZE) / 2,
+        (game.map.width * TILE_SIZE) / 2,
         0,
-        (initialSector.height * TILE_SIZE) / 2,
+        (game.map.height * TILE_SIZE) / 2,
       ),
       recoil: 0,
       bobPhase: 0,
@@ -311,14 +314,14 @@ export const RetroSectorViewport: React.FC = () => {
       raycaster: new THREE.Raycaster(),
     };
 
-    rebuildSceneSector(initialSector);
+    rebuildSceneSector();
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
     }
 
     const canStandAt = (wx: number, wz: number): boolean => {
-      const eng = engineRef.current;
-      if (!eng) return false;
+      const current = gameRef.current;
+      if (!current) return false;
       const radius = 0.45;
       const checks = [
         [wx - radius, wz - radius],
@@ -329,10 +332,10 @@ export const RetroSectorViewport: React.FC = () => {
       for (const [cx, cz] of checks) {
         const tx = Math.round(cx / TILE_SIZE);
         const ty = Math.round(cz / TILE_SIZE);
-        if (tx < 0 || ty < 0 || tx >= eng.sectorData.width || ty >= eng.sectorData.height) {
+        if (tx < 0 || ty < 0 || tx >= current.map.width || ty >= current.map.height) {
           return false;
         }
-        const t = eng.sectorData.tiles[ty * eng.sectorData.width + tx] as TileKind;
+        const t = current.map.tiles[ty * current.map.width + tx] as TileKind;
         if (!isWalkableTile(t)) return false;
       }
       return true;
@@ -340,17 +343,16 @@ export const RetroSectorViewport: React.FC = () => {
 
     const fireWeapon = () => {
       const eng = engineRef.current;
-      if (!eng || eng.viewMode !== 'walkthrough') return;
+      const current = gameRef.current;
+      if (!eng || !current || eng.viewMode !== 'walkthrough') return;
       eng.recoil = 1.0;
       eng.muzzleFlashTimer = 0.08;
       eng.muzzleLight.color.setHex(eng.weapon === 'rg95' ? 0x38bdf8 : 0xffaa33);
       eng.muzzleLight.intensity = 4.5;
       retroAudio.playWeaponFire(eng.weapon);
 
-      setVitals((prev) => ({
-        ...prev,
-        ammo: prev.ammo > 0 ? prev.ammo - 1 : WEAPON_DEFS[eng.weapon].maxAmmo,
-      }));
+      consumeAmmoForShot(current);
+      setUiVersion((v) => v + 1);
 
       // Raycast hit flash against enemies
       if (eng.builtSector) {
@@ -376,20 +378,21 @@ export const RetroSectorViewport: React.FC = () => {
 
     const interactNearby = () => {
       const eng = engineRef.current;
-      if (!eng || !eng.builtSector) return;
+      const current = gameRef.current;
+      if (!eng || !current || !eng.builtSector) return;
       for (const hsPos of eng.builtSector.healthStations) {
         if (eng.playerPos.distanceTo(hsPos) < 3.6) {
+          healPlayerAtStation(current);
+          setUiVersion((v) => v + 1);
           retroAudio.playHealthStation();
-          setVitals((prev) => ({ ...prev, health: Math.min(150, prev.health + 25) }));
           return;
         }
       }
       if (eng.playerPos.distanceTo(eng.builtSector.exitPosition) < 3.6) {
-        setFloor((f) => {
-          const next = f >= 4 ? 1 : f + 1;
-          retroAudio.playElevatorTransition();
-          return next;
-        });
+        advanceFloor(current);
+        rebuildSceneSector();
+        setUiVersion((v) => v + 1);
+        retroAudio.playElevatorTransition();
       }
     };
 
@@ -405,11 +408,11 @@ export const RetroSectorViewport: React.FC = () => {
       } else if (e.code === 'KeyE') {
         interactNearby();
       } else if (e.code === 'Digit2') {
-        setWeapon('shotgun');
+        selectWeapon('shotgun');
       } else if (e.code === 'Digit3') {
-        setWeapon('m16');
+        selectWeapon('m16');
       } else if (e.code === 'Digit4') {
-        setWeapon('rg95');
+        selectWeapon('rg95');
       }
     };
 
@@ -440,8 +443,10 @@ export const RetroSectorViewport: React.FC = () => {
       eng.lastPointerY = e.clientY;
 
       if (eng.viewMode === 'walkthrough') {
-        eng.yaw -= dx * 0.0042;
-        eng.pitch = THREE.MathUtils.clamp(eng.pitch - dy * 0.0032, -0.75, 0.75);
+        const current = gameRef.current;
+        if (!current) return;
+        current.player.yaw -= dx * 0.0042;
+        current.player.pitch = THREE.MathUtils.clamp(current.player.pitch - dy * 0.0032, -0.75, 0.75);
       } else {
         eng.orbitAzimuth -= dx * 0.006;
         eng.orbitPolar = THREE.MathUtils.clamp(eng.orbitPolar - dy * 0.005, 0.25, 1.38);
@@ -505,18 +510,20 @@ export const RetroSectorViewport: React.FC = () => {
     function tick() {
       if (disposed) return;
       const eng = engineRef.current;
-      if (!eng) return;
+      const current = gameRef.current;
+      if (!eng || !current) return;
 
       const dt = Math.min(clock.getDelta(), 0.05);
       const elapsed = clock.elapsedTime;
+      eng.playerPos.set(current.player.pos.x, current.player.pos.y, current.player.pos.z);
 
       if (eng.viewMode === 'walkthrough') {
         eng.weaponRoot.visible = true;
-        if (eng.keys['KeyQ'] || eng.keys['ArrowLeft']) eng.yaw += 2.1 * dt;
-        if (eng.keys['KeyR'] || eng.keys['ArrowRight']) eng.yaw -= 2.1 * dt;
+        if (eng.keys['KeyQ'] || eng.keys['ArrowLeft']) current.player.yaw += 2.1 * dt;
+        if (eng.keys['KeyR'] || eng.keys['ArrowRight']) current.player.yaw -= 2.1 * dt;
 
-        _forward.set(-Math.sin(eng.yaw), 0, -Math.cos(eng.yaw));
-        _right.set(Math.cos(eng.yaw), 0, -Math.sin(eng.yaw));
+        _forward.set(-Math.sin(current.player.yaw), 0, -Math.cos(current.player.yaw));
+        _right.set(Math.cos(current.player.yaw), 0, -Math.sin(current.player.yaw));
 
         let moveZ = 0;
         let moveX = 0;
@@ -528,21 +535,22 @@ export const RetroSectorViewport: React.FC = () => {
         const speed = 7.2 * dt;
         const moving = moveX !== 0 || moveZ !== 0;
         if (moving) {
-          const nx = eng.playerPos.x + (_forward.x * moveZ + _right.x * moveX) * speed;
-          const nz = eng.playerPos.z + (_forward.z * moveZ + _right.z * moveX) * speed;
-          if (canStandAt(nx, eng.playerPos.z)) eng.playerPos.x = nx;
-          if (canStandAt(eng.playerPos.x, nz)) eng.playerPos.z = nz;
+          const nx = current.player.pos.x + (_forward.x * moveZ + _right.x * moveX) * speed;
+          const nz = current.player.pos.z + (_forward.z * moveZ + _right.z * moveX) * speed;
+          if (canStandAt(nx, current.player.pos.z)) current.player.pos.x = nx;
+          if (canStandAt(current.player.pos.x, nz)) current.player.pos.z = nz;
           eng.bobPhase += dt * 9.5;
         }
+        eng.playerPos.set(current.player.pos.x, current.player.pos.y, current.player.pos.z);
 
         const bobY = moving ? Math.sin(eng.bobPhase) * 0.045 : 0;
-        eng.camera.position.x = THREE.MathUtils.damp(eng.camera.position.x, eng.playerPos.x, 16, dt);
+        eng.camera.position.x = THREE.MathUtils.damp(eng.camera.position.x, current.player.pos.x, 16, dt);
         eng.camera.position.y = THREE.MathUtils.damp(eng.camera.position.y, 1.65 + bobY, 16, dt);
-        eng.camera.position.z = THREE.MathUtils.damp(eng.camera.position.z, eng.playerPos.z, 16, dt);
+        eng.camera.position.z = THREE.MathUtils.damp(eng.camera.position.z, current.player.pos.z, 16, dt);
 
         eng.camera.rotation.order = 'YXZ';
-        eng.camera.rotation.y = eng.yaw;
-        eng.camera.rotation.x = eng.pitch;
+        eng.camera.rotation.y = current.player.yaw;
+        eng.camera.rotation.x = current.player.pitch;
         eng.camera.rotation.z = 0;
 
         if (eng.weaponModel) {
@@ -581,9 +589,9 @@ export const RetroSectorViewport: React.FC = () => {
       minimapTick += dt;
       if (minimapTick > 0.12) {
         minimapTick = 0;
-        drawMinimap(eng.sectorData, eng.playerPos.x, eng.playerPos.z, eng.yaw);
+        drawMinimap(current.map, current.player.pos.x, current.player.pos.z, current.player.yaw);
+        let hint: string | null = null;
         if (eng.builtSector && eng.viewMode === 'walkthrough') {
-          let hint: string | null = null;
           for (const hsPos of eng.builtSector.healthStations) {
             if (eng.playerPos.distanceTo(hsPos) < 3.6) {
               hint = 'HEALTH STATION READY · PRESS [E] TO HEAL (+25 HP)';
@@ -593,7 +601,13 @@ export const RetroSectorViewport: React.FC = () => {
           if (!hint && eng.playerPos.distanceTo(eng.builtSector.exitPosition) < 3.6) {
             hint = 'FREIGHT ELEVATOR · PRESS [E] TO ADVANCE FLOOR';
           }
-          setVitals((prev) => (prev.nearbyHint === hint ? prev : { ...prev, nearbyHint: hint }));
+        }
+        setNearbyPrompt(current, hint);
+        const promptEl = promptRef.current;
+        if (promptEl) {
+          const text = hint ?? '';
+          if (promptEl.textContent !== text) promptEl.textContent = text;
+          promptEl.classList.toggle('hidden', !hint || eng.viewMode !== 'walkthrough');
         }
       }
 
@@ -632,14 +646,7 @@ export const RetroSectorViewport: React.FC = () => {
       }
       engineRef.current = null;
     };
-  }, [drawMinimap, rebuildSceneSector]);
-
-  // Sync floor/seed changes into sector generator
-  useEffect(() => {
-    const next = generateSectorMap(seed, floor);
-    setSector(next);
-    rebuildSceneSector(next);
-  }, [seed, floor, rebuildSceneSector]);
+  }, [drawMinimap, rebuildSceneSector, selectWeapon]);
 
   // Sync camera mode
   useEffect(() => {
@@ -648,21 +655,6 @@ export const RetroSectorViewport: React.FC = () => {
     }
   }, [viewMode]);
 
-  // Sync weapon model
-  useEffect(() => {
-    const eng = engineRef.current;
-    if (!eng) return;
-    eng.weapon = weapon;
-    if (eng.weaponModel) {
-      eng.weaponRoot.remove(eng.weaponModel);
-    }
-    const nextModel = buildWeaponViewmodel(weapon);
-    eng.weaponRoot.add(nextModel);
-    eng.weaponModel = nextModel;
-    const def = WEAPON_DEFS[weapon];
-    setVitals((prev) => ({ ...prev, ammo: def.maxAmmo, maxAmmo: def.maxAmmo }));
-  }, [weapon]);
-
   // Sync mute
   useEffect(() => {
     retroAudio.setMuted(muted);
@@ -670,26 +662,38 @@ export const RetroSectorViewport: React.FC = () => {
 
   const handleApplySeed = (e: React.FormEvent) => {
     e.preventDefault();
+    const game = gameRef.current;
+    if (!game) return;
     const parsed = parseInt(seedInput.replace(/[^0-9]/g, ''), 10);
     const clean = Number.isFinite(parsed) && parsed > 0 ? parsed : 790195;
-    setSeed(clean);
     setSeedInput(String(clean));
+    startNewRun(game, clean, game.run.floor);
+    selectWeapon(game.player.activeWeapon);
+    rebuildSceneSector();
     retroAudio.playSectorGenerated();
   };
 
   const handleRandomSeed = () => {
+    const game = gameRef.current;
+    if (!game) return;
     const next = Math.floor(100000 + Math.random() * 899999);
-    setSeed(next);
     setSeedInput(String(next));
+    startNewRun(game, next, game.run.floor);
+    selectWeapon(game.player.activeWeapon);
+    rebuildSceneSector();
     retroAudio.playSectorGenerated();
   };
 
   const handleFloorChange = (f: number) => {
-    setFloor(f);
+    const game = gameRef.current;
+    if (!game) return;
+    advanceFloor(game, f);
+    rebuildSceneSector();
+    setUiVersion((v) => v + 1);
     retroAudio.playElevatorTransition();
   };
 
-  const biome = BIOME_CONFIGS[floor];
+  const biome = BIOME_CONFIGS[state.run.floor];
 
   return (
     <div className="relative w-full h-[calc(100vh-57px)] min-h-[620px] bg-[#0B0E12] overflow-hidden select-none">
@@ -788,7 +792,7 @@ export const RetroSectorViewport: React.FC = () => {
                     type="button"
                     onClick={() => handleFloorChange(f)}
                     className={`px-2 py-1 text-xs font-mono-tabular rounded transition-colors whitespace-nowrap shrink-0 ${
-                      floor === f
+                      state.run.floor === f
                         ? 'bg-amber-500 text-black font-semibold'
                         : 'text-slate-300 hover:text-white hover:bg-white/5'
                     }`}
@@ -851,26 +855,25 @@ export const RetroSectorViewport: React.FC = () => {
 
         {/* Sector Telemetry Readout (Unboxed quiet metrics) */}
         <div className="pointer-events-none hidden lg:flex items-center gap-3 bg-[#161A1F]/90 border border-white/10 rounded-lg px-3 py-2 text-xs text-slate-300 font-mono-tabular">
-          <span>Rooms {sector.rooms.length}</span>
+          <span>Rooms {state.map.rooms.length}</span>
           <span aria-hidden="true" className="text-slate-600">
             ·
           </span>
-          <span>Enemies {sector.enemySpawns.length}</span>
+          <span>Enemies {state.map.enemySpawns.length}</span>
           <span aria-hidden="true" className="text-slate-600">
             ·
           </span>
-          <span className={sector.connectivityOk ? 'text-emerald-400' : 'text-red-400'}>
-            BFS {sector.connectivityOk ? 'Connected' : 'Broken'}
+          <span className={state.map.connectivityOk ? 'text-emerald-400' : 'text-red-400'}>
+            BFS {state.map.connectivityOk ? 'Connected' : 'Broken'}
           </span>
         </div>
       </div>
 
       {/* Interaction Prompt */}
-      {vitals.nearbyHint && viewMode === 'walkthrough' && (
-        <div className="pointer-events-none absolute bottom-24 left-1/2 -translate-x-1/2 z-20 bg-[#161A1F]/95 border border-amber-500/60 px-4 py-1.5 rounded text-xs font-mono-tabular text-amber-300">
-          {vitals.nearbyHint}
-        </div>
-      )}
+      <div
+        ref={promptRef}
+        className="pointer-events-none absolute bottom-24 left-1/2 -translate-x-1/2 z-20 bg-[#161A1F]/95 border border-amber-500/60 px-4 py-1.5 rounded text-xs font-mono-tabular text-amber-300 hidden"
+      />
 
       {/* Control Hint Line */}
       <div className="pointer-events-none absolute bottom-[86px] right-4 z-20 hidden md:block text-[11px] font-mono-tabular text-slate-400 bg-[#0E1114]/85 px-2.5 py-1 rounded border border-white/10">
@@ -887,12 +890,14 @@ export const RetroSectorViewport: React.FC = () => {
             <div>
               <div className="text-[10px] font-mono-tabular text-slate-400 tracking-wider">AMMO</div>
               <div className="text-xl font-bold font-mono-tabular text-red-500 leading-none">
-                {vitals.ammo}
-                <span className="text-xs text-amber-400 ml-1">/{vitals.maxAmmo}</span>
+                {state.player.ammoByWeapon[state.player.activeWeapon]}
+                <span className="text-xs text-amber-400 ml-1">
+                  /{WEAPON_SPECS[state.player.activeWeapon].maxAmmo}
+                </span>
               </div>
             </div>
             <span className="hidden md:inline text-[11px] font-mono-tabular text-slate-300">
-              {WEAPON_DEFS[weapon].name}
+              {WEAPON_SPECS[state.player.activeWeapon].name}
             </span>
           </div>
 
@@ -902,7 +907,7 @@ export const RetroSectorViewport: React.FC = () => {
             <div>
               <div className="text-[10px] font-mono-tabular text-slate-400 tracking-wider">HEALTH</div>
               <div className="text-xl font-bold font-mono-tabular text-red-500 leading-none">
-                {vitals.health}%
+                {state.player.health}%
               </div>
             </div>
           </div>
@@ -912,19 +917,19 @@ export const RetroSectorViewport: React.FC = () => {
             <span className="text-[10px] font-mono-tabular text-slate-400 mr-1">ARMS</span>
             <div className="flex items-center gap-1">
               {(['shotgun', 'm16', 'rg95'] as WeaponSlot[]).map((slot) => {
-                const active = weapon === slot;
+                const active = state.player.activeWeapon === slot;
                 return (
                   <button
                     key={slot}
                     type="button"
-                    onClick={() => setWeapon(slot)}
+                    onClick={() => selectWeapon(slot)}
                     className={`px-2 py-1 text-xs font-mono-tabular font-bold border rounded-sm transition-colors whitespace-nowrap shrink-0 ${
                       active
                         ? 'bg-amber-500 text-black border-amber-300'
                         : 'bg-[#1E232A] text-slate-300 border-[#3B424C] hover:text-white'
                     }`}
                   >
-                    {WEAPON_DEFS[slot].key} {WEAPON_DEFS[slot].name.split(' ')[0]}
+                    {WEAPON_SPECS[slot].key} {WEAPON_SPECS[slot].name.split(' ')[0]}
                   </button>
                 );
               })}
@@ -937,7 +942,7 @@ export const RetroSectorViewport: React.FC = () => {
             <div>
               <div className="text-[10px] font-mono-tabular text-slate-400 tracking-wider">ARMOR</div>
               <div className="text-xl font-bold font-mono-tabular text-red-500 leading-none">
-                {vitals.armor}%
+                {state.player.armor}%
               </div>
             </div>
           </div>
@@ -952,19 +957,25 @@ export const RetroSectorViewport: React.FC = () => {
                 <span
                   title="Blue Keycard"
                   className={`w-2.5 h-3.5 border ${
-                    floor >= 2 ? 'bg-blue-500 border-blue-300' : 'bg-slate-800 border-slate-600'
+                    state.run.floor >= 2
+                      ? 'bg-blue-500 border-blue-300'
+                      : 'bg-slate-800 border-slate-600'
                   }`}
                 />
                 <span
                   title="Yellow Keycard"
                   className={`w-2.5 h-3.5 border ${
-                    floor >= 3 ? 'bg-amber-400 border-amber-200' : 'bg-slate-800 border-slate-600'
+                    state.run.floor >= 3
+                      ? 'bg-amber-400 border-amber-200'
+                      : 'bg-slate-800 border-slate-600'
                   }`}
                 />
                 <span
                   title="Red Keycard"
                   className={`w-2.5 h-3.5 border ${
-                    floor >= 4 ? 'bg-red-500 border-red-300' : 'bg-slate-800 border-slate-600'
+                    state.run.floor >= 4
+                      ? 'bg-red-500 border-red-300'
+                      : 'bg-slate-800 border-slate-600'
                   }`}
                 />
               </div>
