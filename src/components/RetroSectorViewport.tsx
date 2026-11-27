@@ -603,11 +603,12 @@ export const RetroSectorViewport: React.FC = () => {
           }
         }
         setNearbyPrompt(current, hint);
+        const displayedPrompt = current.ui.nearbyPrompt;
         const promptEl = promptRef.current;
         if (promptEl) {
-          const text = hint ?? '';
+          const text = displayedPrompt ?? '';
           if (promptEl.textContent !== text) promptEl.textContent = text;
-          promptEl.classList.toggle('hidden', !hint || eng.viewMode !== 'walkthrough');
+          promptEl.classList.toggle('hidden', !displayedPrompt || eng.viewMode !== 'walkthrough');
         }
       }
 
